@@ -29,6 +29,7 @@ import {
 } from '../utils/quizEngine';
 import { calculateConsistencyStats } from '../utils/streakHeatmap';
 import { speakWord } from '../utils/storage';
+import { buildDatasetHeadwordSet, getGreSynonyms } from '../utils/greSynonyms';
 
 interface DailyPracticeViewProps {
   dataset: VocabDataset;
@@ -49,9 +50,9 @@ interface DailyPracticeViewProps {
 type PracticeStage = 'lobby' | 'active' | 'results';
 
 const QUIZ_MODES: { id: QuizMode; label: string; desc: string }[] = [
-  { id: 'mixed', label: 'Mixed', desc: 'Meanings, synonyms & reverse recall' },
+  { id: 'mixed', label: 'Mixed', desc: 'Meanings, GRE synonyms & reverse recall' },
   { id: 'meaning', label: 'Word → Meaning', desc: 'English word to Bangla meaning' },
-  { id: 'synonym', label: 'Word → Synonym', desc: 'Match closest English synonym' },
+  { id: 'synonym', label: 'Word → Synonym', desc: 'Match high-frequency GRE synonyms' },
   { id: 'reverse', label: 'Meaning → Word', desc: 'Bangla meaning to English word' },
 ];
 
@@ -76,6 +77,10 @@ export const DailyPracticeView: React.FC<DailyPracticeViewProps> = ({
   const [lastSummary, setLastSummary] = useState<QuizAttemptSummary | null>(null);
 
   const starredSet = useMemo(() => new Set(progress.starredWordIds), [progress.starredWordIds]);
+  const datasetHeadwords = useMemo(
+    () => buildDatasetHeadwordSet(dataset.allWords),
+    [dataset.allWords]
+  );
   const stats = useMemo(
     () => calculateConsistencyStats(progress.dailyLogs, todayKey),
     [progress.dailyLogs, todayKey]
@@ -613,14 +618,20 @@ export const DailyPracticeView: React.FC<DailyPracticeViewProps> = ({
                 </p>
               )}
 
-              {currentQuestion.word.synonyms.length > 0 && (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  <span className="font-medium text-slate-600 dark:text-slate-300">
-                    Synonyms:{' '}
-                  </span>
-                  {currentQuestion.word.synonyms.slice(0, 8).join(' · ')}
-                </p>
-              )}
+              {(() => {
+                const greSyns = getGreSynonyms(currentQuestion.word, datasetHeadwords);
+                const displaySyns =
+                  greSyns.length > 0 ? greSyns : currentQuestion.word.synonyms;
+                if (displaySyns.length === 0) return null;
+                return (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    <span className="font-medium text-slate-600 dark:text-slate-300">
+                      {greSyns.length > 0 ? 'GRE Synonyms: ' : 'Synonyms: '}
+                    </span>
+                    {displaySyns.slice(0, 8).join(' · ')}
+                  </p>
+                );
+              })()}
 
               <div className="pt-2">
                 <button
@@ -807,11 +818,17 @@ export const DailyPracticeView: React.FC<DailyPracticeViewProps> = ({
                       {word.mnemonic}
                     </p>
                   )}
-                  {word.synonyms.length > 0 && (
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      Synonyms: {word.synonyms.slice(0, 7).join(' · ')}
-                    </p>
-                  )}
+                  {(() => {
+                    const greSyns = getGreSynonyms(word, datasetHeadwords);
+                    const displaySyns = greSyns.length > 0 ? greSyns : word.synonyms;
+                    if (displaySyns.length === 0) return null;
+                    return (
+                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        {greSyns.length > 0 ? 'GRE Synonyms: ' : 'Synonyms: '}
+                        {displaySyns.slice(0, 7).join(' · ')}
+                      </p>
+                    );
+                  })()}
                 </li>
               ))}
             </ul>

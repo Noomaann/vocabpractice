@@ -9,6 +9,11 @@ import {
   generateQuizQuestions,
   getCompletedWordPool,
 } from './quizEngine';
+import {
+  buildDatasetHeadwordSet,
+  getGreSynonyms,
+  isHighFrequencyGreSynonym,
+} from './greSynonyms';
 import { createInitialProgressState } from './storage';
 
 const rawJson = JSON.parse(
@@ -23,16 +28,20 @@ test('normalizes the full 30-set 900-word vocabulary dataset cleanly', () => {
   assert.equal(fullDataset.sets[0].words.length, 30);
 });
 
-test('sanitizes junk synonyms, URLs, and Example notes', () => {
+test('sanitizes junk synonyms, URLs, Example notes, and broken parenthetical fragments', () => {
   const { synonyms, notes } = sanitizeSynonyms([
     '(empty)',
     'https://www.youtube.com/watch?v=123',
     'Example: Magician',
     'adroit',
     'Adroit',
-    'dexterous(of a hand',
+    'languorous(of a person',
+    'manner',
+    'or gesture)',
+    'or emotion)',
+    'dexterous(of a hand)',
   ]);
-  assert.deepEqual(synonyms, ['adroit', 'dexterous']);
+  assert.deepEqual(synonyms, ['adroit', 'languorous', 'dexterous']);
   assert.deepEqual(notes, ['Example: Magician']);
 });
 
@@ -161,3 +170,115 @@ test('applyQuizResultToState keeps day incomplete below 90% and clears it at 90%
   assert.equal(afterPass.dailyLogs['2026-12-04'].passedAttempts, 1);
   assert.equal(afterPass.dailyLogs['2026-12-04'].bestAccuracy, 90);
 });
+
+test('filters out slang, casual, obscure, and malformed synonyms from GRE synonym pool', () => {
+  const headwords = buildDatasetHeadwordSet(fullDataset.allWords);
+
+  // Slang, casual, ultra-obscure, and malformed fragments must be rejected
+  const disallowed = [
+    'poop',
+    'bigly',
+    'bootlicking',
+    'knackered',
+    'iffy',
+    'OK',
+    'basket',
+    'gabby',
+    'barratrous',
+    'infract',
+    'weak',
+    'liquid',
+    'earthly',
+    'manner',
+    'or gesture)',
+    'or emotion)',
+    'common place',
+  ];
+  for (const word of disallowed) {
+    assert.equal(
+      isHighFrequencyGreSynonym(word, headwords),
+      false,
+      `Expected "${word}" to be rejected as a non-GRE synonym`
+    );
+  }
+
+  // Genuine high-frequency GRE synonyms must be accepted
+  const allowed = [
+    'garrulous',
+    'prolix',
+    'sycophantic',
+    'unctuous',
+    'mercurial',
+    'fickle',
+    'vapid',
+    'banal',
+    'prosaic',
+    'assiduous',
+    'abstruse',
+    'mollify',
+    'appease',
+    'laconic',
+    'reticent',
+  ];
+  for (const word of allowed) {
+    assert.equal(
+      isHighFrequencyGreSynonym(word, headwords),
+      true,
+      `Expected "${word}" to be accepted as a high-frequency GRE synonym`
+    );
+  }
+
+  // Verify Set 01 "Obsequious" keeps GRE synonyms and drops "bootlicking"
+  const obsequious = fullDataset.allWords.find((w) => w.word === 'Obsequious');
+  assert.ok(obsequious);
+  const obsequiousGreSyns = getGreSynonyms(obsequious, headwords);
+  assert.ok(obsequiousGreSyns.includes('sycophantic'));
+  assert.ok(obsequiousGreSyns.includes('servile'));
+  assert.equal(obsequiousGreSyns.includes('bootlicking'), false);
+});
+
+test('synonym quiz mode produces strictly high-frequency GRE answers and distractors', () => {
+  const headwords = buildDatasetHeadwordSet(fullDataset.allWords);
+  let seed = 1337;
+  const deterministicRng = () => {
+    seed = (seed * 1664525 + 1013904223) % 4294967296;
+    return seed / 4294967296;
+  };
+
+  // Even with only Set 01 completed, a 20-question synonym quiz yields 20 GRE synonym questions
+  const set1Pool = getCompletedWordPool(fullDataset, [fullDataset.sets[0].id]);
+  const set1Questions = generateQuizQuestions(set1Pool, fullDataset.allWords, {
+    count: 20,
+    mode: 'synonym',
+    rng: deterministicRng,
+  });
+  assert.equal(set1Questions.length, 20);
+  const synQuestionsCount = set1Questions.filter((q) => q.kind === 'word-to-synonym').length;
+  assert.equal(synQuestionsCount, 20);
+
+  // Stress test across the entire 900-word dataset
+  const allQuestions = generateQuizQuestions(fullDataset.allWords, fullDataset.allWords, {
+    count: 200,
+    mode: 'synonym',
+    rng: deterministicRng,
+  });
+  assert.equal(allQuestions.length, 200);
+
+  for (const q of allQuestions) {
+    assert.equal(q.options.length, 4);
+    if (q.kind === 'word-to-synonym') {
+      assert.equal(q.promptSubtext, 'Select the closest GRE synonym');
+      const labels = new Set<string>();
+      for (const opt of q.options) {
+        assert.equal(
+          isHighFrequencyGreSynonym(opt.label, headwords),
+          true,
+          `Option "${opt.label}" for "${q.word.word}" is not a high-frequency GRE synonym`
+        );
+        labels.add(opt.label.toLowerCase());
+      }
+      assert.equal(labels.size, 4);
+    }
+  }
+});
+

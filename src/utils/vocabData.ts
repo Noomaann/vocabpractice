@@ -25,11 +25,19 @@ export function sanitizeSynonyms(rawSynonyms: unknown): {
   const synonyms: string[] = [];
   const notes: string[] = [];
   const seen = new Set<string>();
+  let insideBrokenParen = false;
 
   for (const item of rawSynonyms) {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
     if (!trimmed) continue;
+
+    if (insideBrokenParen) {
+      if (trimmed.includes(')')) {
+        insideBrokenParen = false;
+      }
+      continue;
+    }
 
     if (URL_PATTERN.test(trimmed)) {
       continue;
@@ -44,8 +52,23 @@ export function sanitizeSynonyms(rawSynonyms: unknown): {
       continue;
     }
 
-    // Strip parenthetical usage hints if they look cut off or noisy, keep clean synonym phrase
+    // Drop orphan closing fragments from comma-split parentheticals (e.g. "or gesture)")
+    const hasOpenParen = trimmed.includes('(');
+    const hasCloseParen = trimmed.includes(')');
+    if ((hasCloseParen && !hasOpenParen) || /^or\s+/i.test(trimmed)) {
+      continue;
+    }
+
+    // Track unclosed parentheticals like "languorous(of a person" so following fragments are skipped
+    const lastOpen = trimmed.lastIndexOf('(');
+    const lastClose = trimmed.lastIndexOf(')');
+    if (lastOpen !== -1 && lastOpen > lastClose) {
+      insideBrokenParen = true;
+    }
+
+    // Strip parenthetical usage hints, keep clean synonym phrase
     const cleaned = trimmed
+      .replace(/\s*\([^)]*\)/g, '')
       .replace(/\s*\([^)]*$/g, '')
       .replace(/\.$/, '')
       .trim();

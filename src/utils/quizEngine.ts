@@ -10,6 +10,13 @@ import type {
   VocabWord,
   WordPerformance,
 } from '../types/vocab';
+import {
+  buildDatasetHeadwordSet,
+  cleanSynonymToken,
+  getTieredGreSynonyms,
+  pickWeightedGreSynonym,
+  type TieredGreSynonyms,
+} from './greSynonyms';
 
 export const DAILY_QUIZ_LENGTH = 20;
 export const DAILY_PASS_PERCENT = 90;
@@ -55,44 +62,31 @@ export function shuffleArray<T>(items: T[], rng: () => number = Math.random): T[
   return copy;
 }
 
-function cleanDisplaySynonym(synonym: string): string {
-  // Remove trailing usage notes in parens for clean MCQ option labels, e.g. "appease(someone)" -> "appease"
-  const stripped = synonym.replace(/\s*\([^)]*\)/g, '').trim();
-  return stripped || synonym.trim();
-}
-
-function getUsableSynonyms(word: VocabWord): string[] {
-  const results: string[] = [];
-  const seen = new Set<string>();
-  const selfLower = word.word.toLowerCase();
-
+function getAllRawSynonymKeys(word: VocabWord): Set<string> {
+  const keys = new Set<string>();
+  keys.add(word.word.trim().toLowerCase());
   for (const raw of word.synonyms) {
-    const cleaned = cleanDisplaySynonym(raw);
-    const lower = cleaned.toLowerCase();
-    if (!cleaned || lower === selfLower || cleaned.length > 32) continue;
-    if (!seen.has(lower)) {
-      seen.add(lower);
-      results.push(cleaned);
-    }
+    const cleaned = cleanSynonymToken(raw).toLowerCase();
+    if (cleaned) keys.add(cleaned);
   }
-  return results;
+  return keys;
 }
 
 function pickQuestionKind(
-  word: VocabWord,
+  _word: VocabWord,
   mode: QuizMode,
   index: number,
-  usableSynonyms: string[]
+  greSynonyms: string[]
 ): QuestionKind {
-  const hasSynonym = usableSynonyms.length > 0;
+  const hasGreSynonym = greSynonyms.length > 0;
 
   if (mode === 'meaning') return 'word-to-meaning';
   if (mode === 'reverse') return 'meaning-to-word';
-  if (mode === 'synonym') return hasSynonym ? 'word-to-synonym' : 'word-to-meaning';
+  if (mode === 'synonym') return hasGreSynonym ? 'word-to-synonym' : 'word-to-meaning';
 
-  // Mixed mode: balanced rotation across meaning, synonym (when available), and reverse recall
+  // Mixed mode: balanced rotation across meaning, GRE synonym (when available), and reverse recall
   const cycle = index % 4;
-  if (cycle === 1 && hasSynonym) return 'word-to-synonym';
+  if (cycle === 1 && hasGreSynonym) return 'word-to-synonym';
   if (cycle === 2) return 'meaning-to-word';
   return 'word-to-meaning';
 }
@@ -148,11 +142,53 @@ export function generateQuizQuestions(
   if (pool.length === 0) return [];
 
   const sourceWords = distractorSource.length >= 4 ? distractorSource : pool;
-  const selectedWords = selectTargetWords(pool, count, wordStats, prioritizeWeak, rng);
+  const datasetHeadwords = buildDatasetHeadwordSet(sourceWords);
+
+  // Precompute tiered high-frequency GRE synonyms for every word in pool + source
+  const greSynonymsById = new Map<string, TieredGreSynonyms>();
+  const lookupGreSynonyms = (word: VocabWord): TieredGreSynonyms => {
+    const cached = greSynonymsById.get(word.id);
+    if (cached) return cached;
+    const syns = getTieredGreSynonyms(word, datasetHeadwords);
+    greSynonymsById.set(word.id, syns);
+    return syns;
+  };
+
+  for (const w of sourceWords) lookupGreSynonyms(w);
+  for (const w of pool) lookupGreSynonyms(w);
+
+  // In pure synonym mode, draw first from pool words that actually have high-frequency GRE synonyms
+  let selectedWords: VocabWord[];
+  if (mode === 'synonym') {
+    const withGreSyn = pool.filter((w) => lookupGreSynonyms(w).all.length > 0);
+    if (withGreSyn.length >= Math.min(count, pool.length)) {
+      selectedWords = selectTargetWords(withGreSyn, count, wordStats, prioritizeWeak, rng);
+    } else {
+      const remaining = pool.filter((w) => lookupGreSynonyms(w).all.length === 0);
+      const pickedWithSyn = selectTargetWords(
+        withGreSyn,
+        withGreSyn.length,
+        wordStats,
+        prioritizeWeak,
+        rng
+      );
+      const neededFallback = Math.min(count, pool.length) - pickedWithSyn.length;
+      const pickedFallback = selectTargetWords(
+        remaining,
+        neededFallback,
+        wordStats,
+        prioritizeWeak,
+        rng
+      );
+      selectedWords = shuffleArray([...pickedWithSyn, ...pickedFallback], rng);
+    }
+  } else {
+    selectedWords = selectTargetWords(pool, count, wordStats, prioritizeWeak, rng);
+  }
 
   return selectedWords.map((word, index) => {
-    const usableSynonyms = getUsableSynonyms(word);
-    let kind = pickQuestionKind(word, mode, index, usableSynonyms);
+    const tieredGreSynonyms = lookupGreSynonyms(word);
+    let kind = pickQuestionKind(word, mode, index, tieredGreSynonyms.all);
 
     const buildOptionsForKind = (
       activeKind: QuestionKind
@@ -226,28 +262,36 @@ export function generateQuizQuestions(
         };
       }
 
-      // word-to-synonym
-      if (usableSynonyms.length === 0) return null;
-      const correctLabel =
-        usableSynonyms[Math.floor(rng() * usableSynonyms.length)] || usableSynonyms[0];
-      const forbidden = new Set([
-        word.word.toLowerCase(),
-        ...usableSynonyms.map((s) => s.toLowerCase()),
+      // word-to-synonym (strictly high-frequency GRE synonyms for both answer and distractors)
+      const correctLabel = pickWeightedGreSynonym(tieredGreSynonyms, rng);
+      if (!correctLabel) return null;
+      const targetAllKeys = getAllRawSynonymKeys(word);
+      const forbidden = new Set<string>([
+        ...targetAllKeys,
+        ...tieredGreSynonyms.all.map((s) => s.toLowerCase()),
       ]);
       const distractors: string[] = [];
 
       for (const candidate of shuffleArray(sourceWords, rng)) {
         if (candidate.id === word.id) continue;
-        const candSyns = getUsableSynonyms(candidate);
-        if (candSyns.length === 0) continue;
-        const pick = candSyns[Math.floor(rng() * candSyns.length)];
-        const key = pick.toLowerCase();
-        if (forbidden.has(key)) continue;
-        // Also ensure candidate doesn't share synonyms with the target word
-        const sharesMeaning = candSyns.some((s) => forbidden.has(s.toLowerCase()));
+        const candTiered = lookupGreSynonyms(candidate);
+        if (candTiered.all.length === 0) continue;
+
+        // Ensure candidate is semantically unrelated to target word
+        const candAllKeys = getAllRawSynonymKeys(candidate);
+        let sharesMeaning = false;
+        for (const k of candAllKeys) {
+          if (targetAllKeys.has(k)) {
+            sharesMeaning = true;
+            break;
+          }
+        }
         if (sharesMeaning) continue;
 
-        forbidden.add(key);
+        const pick = pickWeightedGreSynonym(candTiered, rng, forbidden);
+        if (!pick) continue;
+
+        forbidden.add(pick.toLowerCase());
         distractors.push(pick);
         if (distractors.length === 3) break;
       }
@@ -265,7 +309,7 @@ export function generateQuizQuestions(
 
       return {
         prompt: word.word,
-        promptSubtext: 'Select the closest synonym',
+        promptSubtext: 'Select the closest GRE synonym',
         options: shuffleArray(rawOptions, rng),
       };
     };
